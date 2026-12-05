@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Build and verify the app bundle
+        run: |
+          ./build.sh
+          codesign --verify --deep --strict build/Sleepless.app
+
+      - name: Test sleep logic and shortcut handling
+        run: |
+          xcrun swift test --build-system swiftbuild \
+            --scratch-path build/swiftpm/tests --only-use-versions-from-resolved-file
+          mkdir -p build/tests
+          xcrun swiftc -parse-as-library Schedule.swift tests/ScheduleTests.swift -o build/tests/schedule
+          xcrun swiftc -parse-as-library Schedule.swift TemporaryWake.swift tests/TemporaryWakeTests.swift -o build/tests/temporary-wake
+          xcrun swiftc -parse-as-library LidWarning.swift tests/LidWarningTests.swift -o build/tests/lid-warning
+          build/tests/schedule
+          build/tests/temporary-wake
+          build/tests/lid-warning

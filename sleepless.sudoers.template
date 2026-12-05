@@ -1,0 +1,3 @@
+# Optional clamshell grant. Review SECURITY.md before installing.
+# Replace __USER__ with the local account's short name.
+__USER__ ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1
