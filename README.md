@@ -10,6 +10,13 @@ macOS 菜单栏工具，可在下载、同步或长任务期间让 Mac 保持运
 
 三档都可以设置时间和剩余电量结束条件，先达到的条件生效。每周计划适用于合盖模式。右键菜单提供立即休眠、立即熄屏和先熄屏再休眠。全局快捷键在应用设置中录制。
 
+<!-- capture-readme-demo -->
+## 每周计划演示
+
+[![演示视频封面](docs/media/sleepless-weekly-plan-preview.png)](https://github.com/user-attachments/assets/62c98095-1337-4a3a-808e-1d3563fca0a5)
+
+[观看演示](https://github.com/user-attachments/assets/62c98095-1337-4a3a-808e-1d3563fca0a5) · 用原生每周计划编辑器添加「下班通勤」，并检查周一至周五 18:00–19:00 显示在列表中。编辑隔离的示例规则，不改变 macOS 电源状态。
+
 ## 从源码运行
 
 准备带 macOS 26 SDK 或更新版 SDK 的完整 Xcode。进入源码目录运行下列命令。首次构建时 SwiftPM 会获取锁定版本的 KeyboardShortcuts。
