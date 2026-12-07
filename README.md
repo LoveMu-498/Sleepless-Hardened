@@ -13,7 +13,7 @@ macOS 菜单栏工具，可在下载、同步或长任务期间让 Mac 保持运
 <!-- capture-readme-demo -->
 ## 每周计划演示
 
-[![演示视频封面](docs/media/sleepless-weekly-plan-preview.png)](https://github.com/user-attachments/assets/62c98095-1337-4a3a-808e-1d3563fca0a5)
+[![演示视频封面](docs/media/sleepless-weekly-plan-preview.png)](https://github.com/LoveMu-498/Sleepless-Hardened/pull/1)
 
 [观看演示](https://github.com/user-attachments/assets/62c98095-1337-4a3a-808e-1d3563fca0a5) · 用原生每周计划编辑器添加「下班通勤」，并检查周一至周五 18:00–19:00 显示在列表中。编辑隔离的示例规则，不改变 macOS 电源状态。
 
