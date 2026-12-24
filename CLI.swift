@@ -22,13 +22,13 @@ enum SleeplessCLI {
       sleepless test-warning              试听警告音，不更改休眠状态
       sleepless status                    当前状态与下次执行
       sleepless temporary [--for MINUTES | --until YYYY-MM-DDTHH:mm] [--battery PERCENT]
-                                          临时保持运行，至少提供一个结束条件，先到即结束
+                                          临时保持运行，未指定时间时最多 16 小时，电量先到即结束
       sleepless stop-temporary            仅结束临时保持运行
-      sleepless on                        开启合盖模式
+      sleepless on                        开启合盖模式，默认最多 16 小时
       sleepless off                       结束保持运行
       sleepless for MINUTES               开启合盖模式，1–1440 分钟后关闭
       sleepless until YYYY-MM-DDTHH:mm    开启合盖模式，到指定本地日期时间关闭
-      sleepless cancel                    取消本次定时；不删除每周计划
+      sleepless cancel                    合盖档恢复默认时限，不删除每周计划
       sleepless skip-next                 跳过下次计划；时段内则取消本次自动开启
       sleepless schedule path             配置文件路径
       sleepless schedule list             显示已载入的配置
@@ -37,10 +37,11 @@ enum SleeplessCLI {
 
     配置：version=1, enabled=true, rules=[]；days 为周一=1 至周日=7。
     单点：{"id":"下班","days":[1,2,3,4,5],"at":"18:30"}
-    时段：{"id":"通勤","days":[1,2,3,4,5],"start":"18:30","end":"19:15"}
+    时段：{"id":"通勤","days":[1,2,3,4,5],"start":"18:30","end":"20:30"}
     end 早于 start 表示跨午夜；星期按开始日。配置直接编辑后约 1 秒生效。
-    时段结束仅在本次应用运行中观察到开始且未手动关闭时自动开启。
-    重叠时段保持关闭直到全部结束；重启、补执行、低电量不会自动开启。
+    每条可设 mode（display、idle、clamshell）、action（on、off）和 enabled（布尔值）。
+    默认合盖档、关闭、启用。时段结束执行相反操作。错过开启不补开。
+    时段长度为 2 至 22 小时，停用计划也适用。已启用的计划不得重叠，操作之间至少相隔 5 分钟。
     """
 
     static func localDate(_ text: String) throws -> Date {
@@ -140,7 +141,7 @@ enum SleeplessCLI {
             }
         }
         let conditions = WakeEndConditions(deadline: deadline, batteryLimit: batteryLimit)
-        try conditions.validate(now: now)
+        try conditions.validate(now: now, requireEndCondition: false)
         return conditions
     }
 }

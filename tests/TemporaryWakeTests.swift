@@ -33,7 +33,7 @@ import Foundation
         precondition((try? WakeEndConditions(deadline: now, batteryLimit: 40).validate(now: now)) == nil)
         precondition((try? WakeEndConditions(deadline: nil, batteryLimit: 100).validate(now: now)) == nil)
         let initial = try WakePreferences.defaults.conditions(now: now)
-        precondition(initial == WakeEndConditions(deadline: nil, batteryLimit: 20))
+        precondition(initial == WakeEndConditions(deadline: now.addingTimeInterval(57600), batteryLimit: 20))
         precondition(initial.endReason(now: now, power: BatteryPower(onBattery: false, percent: nil)) == nil)
         precondition(initial.endReason(now: now, power: BatteryPower(onBattery: true, percent: nil)) == "无法读取电池电量")
         var saved = WakePreferences.defaults
@@ -44,7 +44,7 @@ import Foundation
         let updatedTimer = try WakeConditionEdit.timer(.minutes(15)).merged(with: combined, now: later)
         precondition(updatedTimer == WakeEndConditions(deadline: later.addingTimeInterval(900), batteryLimit: 40))
         let clearedTimer = try WakeConditionEdit.timer(.off).merged(with: combined, now: now)
-        precondition(clearedTimer == WakeEndConditions(deadline: nil, batteryLimit: 40))
+        precondition(clearedTimer == WakeEndConditions(deadline: now.addingTimeInterval(57600), batteryLimit: 40))
         let savedTimer = try saved.conditions(now: later)
         precondition(savedTimer.deadline == later.addingTimeInterval(900), "saved duration starts at the next launch time")
         for selection in [WakeTimerChoice.off, .minutes(15), .until(deadline)] {

@@ -6,12 +6,46 @@ struct ScheduleError: LocalizedError {
     init(_ message: String) { self.message = message }
 }
 
+enum PlanMode: String, Codable, CaseIterable {
+    case display, idle, clamshell
+    var title: String {
+        switch self {
+        case .display: "亮屏档"
+        case .idle: "熄屏档"
+        case .clamshell: "合盖档"
+        }
+    }
+}
+
+enum PlanAction: String, Codable { case on, off }
+
+enum PlanDuration {
+    static let day = 1440
+    static let limits = 120...1320
+    static let requirement = "时段长度须为 2 至 22 小时"
+
+    static func minutes(from start: Int, to end: Int) -> Int {
+        (end - start + day) % day
+    }
+
+    static func boundedEnd(from start: Int, to end: Int) -> Int {
+        let duration = min(limits.upperBound, max(limits.lowerBound, minutes(from: start, to: end)))
+        return (start + duration) % day
+    }
+}
+
 struct WeeklyRule: Codable, Equatable {
     var id: String
     var days: [Int] // ISO weekday: Monday=1 ... Sunday=7, referring to the start day.
     var at: String?
     var start: String?
     var end: String?
+    var mode: PlanMode?
+    var action: PlanAction?
+    var target: PlanMode { mode ?? .clamshell }
+    var startsOn: Bool { action == .on }
+    var enabled: Bool?
+    var isEnabled: Bool { enabled ?? true }
 
     static func minutes(_ text: String) throws -> Int {
         guard text.range(of: #"^([01][0-9]|2[0-3]):[0-5][0-9]$"#, options: .regularExpression) != nil else {
@@ -30,7 +64,10 @@ struct WeeklyRule: Codable, Equatable {
         }
         if let at, start == nil, end == nil { _ = try Self.minutes(at) }
         else if at == nil, let start, let end {
-            guard try Self.minutes(start) != Self.minutes(end) else { throw ScheduleError("\(id)：开始和结束不能相同") }
+            let duration = try PlanDuration.minutes(from: Self.minutes(start), to: Self.minutes(end))
+            guard PlanDuration.limits.contains(duration) else {
+                throw ScheduleError("「\(id)」的\(PlanDuration.requirement)，请调整开始或结束时间。")
+            }
         } else { throw ScheduleError("\(id)：只能指定 at 或一组 start/end") }
     }
 }
@@ -39,6 +76,8 @@ struct ScheduleConfig: Codable, Equatable {
     var version = 1
     var enabled = true
     var rules: [WeeklyRule] = []
+
+    var enabledCount: Int { enabled ? rules.filter(\.isEnabled).count : 0 }
 
     // JSON with // and /* */ comments. Preserve strings, whitespace and byte offsets;
     // replacing comments with spaces must not turn invalid `1/*...*/2` into `12`.
@@ -87,8 +126,8 @@ struct ScheduleConfig: Codable, Equatable {
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               Set(object.keys).isSubset(of: ["version", "enabled", "rules"]),
               let rows = object["rules"] as? [[String: Any]],
-              rows.allSatisfy({ Set($0.keys).isSubset(of: ["id", "days", "at", "start", "end"]) }) else {
-            throw ScheduleError("配置字段不正确；仅支持 version、enabled、rules 及 id/days/at/start/end")
+              rows.allSatisfy({ Set($0.keys).isSubset(of: ["id", "days", "at", "start", "end", "enabled", "mode", "action"]) }) else {
+            throw ScheduleError("配置字段不正确；仅支持 version、enabled、rules 及 id/days/at/start/end/enabled/mode/action")
         }
         let result = try JSONDecoder().decode(Self.self, from: data)
         try result.validate()
@@ -100,6 +139,26 @@ struct ScheduleConfig: Codable, Equatable {
             throw ScheduleError("配置版本必须为 1，规则 id 唯一且最多 100 条")
         }
         try rules.forEach { try $0.validate() }
+        guard enabled else { return }
+        // Compare a circular week in local wall-clock minutes, including Sunday overnight.
+        var slots: [(start: Int, end: Int, name: String)] = []
+        for rule in rules where rule.isEnabled {
+            let start = try WeeklyRule.minutes(rule.at ?? rule.start!)
+            let end = try rule.end.map(WeeklyRule.minutes) ?? start
+            let duration = PlanDuration.minutes(from: start, to: end)
+            for day in rule.days {
+                let minute = (day - 1) * 1440 + start
+                slots.append((minute, minute + duration, rule.id))
+            }
+        }
+        slots.sort { $0.start < $1.start }
+        for i in slots.indices {
+            let current = slots[i]
+            let next = slots[(i + 1) % slots.count]
+            if next.start + (i == slots.count - 1 ? 10080 : 0) < current.end + 5 {
+                throw ScheduleError("「\(current.name)」与「\(next.name)」时间冲突。请错开至少 5 分钟，或停用其中一条。")
+            }
+        }
     }
 
     func encoded() throws -> Data {
@@ -113,11 +172,18 @@ struct ScheduleConfig: Codable, Equatable {
 struct ScheduleOccurrence: Equatable {
     let key: String
     let ruleID: String
+    let mode: PlanMode
+    let startsOn: Bool
+    let legacy: Bool
     let start: Date
     let end: Date?
 }
 
 struct ScheduleDecision {
+    var ruleIDs: [String] = []
+    var openMode: PlanMode?
+    var until: Date?
+    var closeTemporary = Set<PlanMode>()
     var mustOff = false
     var resume = false
     var reason = ""
@@ -153,7 +219,7 @@ struct ScheduleEngine {
         for offset in -1...8 {
             guard let date = calendar.date(byAdding: .day, value: offset, to: day) else { continue }
             let weekday = (calendar.component(.weekday, from: date) + 5) % 7 + 1
-            for rule in config.rules where rule.days.contains(weekday) {
+            for rule in config.rules where rule.isEnabled && rule.days.contains(weekday) {
                 let text = rule.at ?? rule.start!
                 let minute = try! WeeklyRule.minutes(text) // Config validated at the boundary.
                 guard let start = calendar.date(bySettingHour: minute / 60, minute: minute % 60, second: 0,
@@ -169,7 +235,7 @@ struct ScheduleEngine {
                 }
                 let parts = calendar.dateComponents([.year, .month, .day], from: date)
                 let key = "\(rule.id)|\(parts.year!)-\(parts.month!)-\(parts.day!)|\(text)"
-                result.append(.init(key: key, ruleID: rule.id, start: start, end: end))
+                result.append(.init(key: key, ruleID: rule.id, mode: rule.target, startsOn: rule.startsOn, legacy: rule.mode == nil && rule.action == nil, start: start, end: end))
             }
         }
         return result.sorted { $0.start == $1.start ? $0.key < $1.key : $0.start < $1.start }
@@ -195,17 +261,18 @@ struct ScheduleEngine {
     mutating func suppressResume() { resumeEligible = false; suppressUntilIdle = true }
     mutating func didWake() { suppressResume(); suppressNextResume = true }
 
-    mutating func skipNext(now: Date, calendar: Calendar = .autoupdatingCurrent) throws -> String {
+    mutating func skipNext(now: Date, calendar: Calendar = .autoupdatingCurrent, protectedDeadline: Date? = nil) throws -> String {
         let all = occurrences(now: now, calendar: calendar)
         // During an interval, skipping means remaining OFF at its end, not enabling now.
-        let current = active(now: now, calendar: calendar)
+        let current = active(now: now, calendar: calendar).filter { !$0.startsOn }
         if !current.isEmpty {
             current.forEach { skipped.insert($0.key) }
             resumeEligible = false
-            return "已跳过当前通勤时段，本次不会自动开启"
+            return "已跳过当前关闭时段，本次不会自动开启"
         }
         let next = all.first { $0.start > now }
-        if let deadline, deadline > now, next == nil || deadline <= next!.start {
+        if let deadline, deadline != protectedDeadline, deadline > now, !all.contains(where: { $0.startsOn && $0.end == deadline }),
+           next == nil || deadline <= next!.start {
             self.deadline = nil
             return "已取消本次定时关闭"
         }
@@ -216,32 +283,54 @@ struct ScheduleEngine {
 
     mutating func evaluate(now: Date, calendar: Calendar = .autoupdatingCurrent, temporaryWakeActive: Bool = false) -> ScheduleDecision {
         let clockChanged = now < previous || timezoneID != calendar.timeZone.identifier
-        if clockChanged || temporaryWakeActive { suppressResume() }
+        if clockChanged { suppressResume() }
         let nearby = occurrences(now: now, calendar: calendar)
         let earlier = now.timeIntervalSince(previous) > 86400 ? occurrences(now: previous, calendar: calendar) : []
         let all = Dictionary((nearby + earlier).map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first }).values.sorted { $0.start < $1.start }
-        let current = all.filter { $0.start <= now && ($0.end.map { now < $0 } ?? false) }
+        let closing = all.filter { !$0.startsOn }
+        if temporaryWakeActive, closing.contains(where: { $0.legacy && $0.mode == .clamshell && $0.start <= now && ($0.end ?? .distantPast) > previous }) {
+            suppressResume()
+        }
+        let current = closing.filter { $0.start <= now && ($0.end.map { now < $0 } ?? false) }
         let crossed = all.filter { $0.start > previous && $0.start <= now && !consumed.contains($0.key) }
-        let wasActive = all.contains { $0.start <= previous && ($0.end.map { previous < $0 } ?? false) }
+        let wasActive = closing.contains { $0.start <= previous && ($0.end.map { previous < $0 } ?? false) }
         for event in crossed { consumed.insert(event.key) }
         if initialEvaluation, current.contains(where: { $0.start <= previous }) { suppressUntilIdle = true }
-        if !clockChanged, !suppressNextResume, !suppressUntilIdle, crossed.contains(where: { $0.start > highWater && $0.end != nil && $0.end! > now }) { resumeEligible = true }
+        if !clockChanged, !suppressNextResume, !suppressUntilIdle, crossed.contains(where: { !$0.startsOn && $0.start > highWater && $0.end != nil && $0.end! > now }) { resumeEligible = true }
         var decision = ScheduleDecision()
-        let pointDue = crossed.contains { $0.end == nil }
+        let ending = all.filter { event in
+            event.startsOn && (event.end.map { $0 > previous && $0 <= now } ?? false)
+        }
+        let stops = crossed.filter { !$0.startsOn && $0.end == nil } + ending
+        decision.ruleIDs = (crossed + ending + current).map(\.ruleID)
+        for event in stops + current where event.mode != .clamshell {
+            decision.closeTemporary.insert(event.mode)
+        }
+        let pointDue = stops.contains { $0.mode == .clamshell }
+        if !clockChanged, !suppressNextResume,
+           let event = crossed.last(where: { $0.startsOn && $0.start > highWater && now.timeIntervalSince($0.start) < 5 }) {
+            decision.openMode = event.mode
+            decision.until = event.end
+        }
         let deadlineDue = deadline.map { $0 <= now } ?? false
         if deadlineDue || pointDue {
             pendingOff = true
             suppressResume()
-            decision.reason = deadlineDue ? "定时结束" : "通勤时间已到"
+            decision.reason = deadlineDue ? "定时结束" : "计划时间已到"
         }
-        decision.mustOff = pendingOff || !current.isEmpty
-        if !current.isEmpty { decision.reason = "通勤时段内" }
+        decision.mustOff = pendingOff || current.contains { $0.mode == .clamshell }
+        if current.contains(where: { $0.mode == .clamshell }) { decision.reason = "合盖档计划关闭时段内" }
         if !decision.mustOff, wasActive, current.isEmpty, resumeEligible, !clockChanged {
             // Don't enable late after suspension, a long main-thread stall or a missed end.
-            let lastEnd = all.compactMap(\.end).filter { $0 > previous && $0 <= now }.max()
-            decision.resume = lastEnd.map { now.timeIntervalSince($0) <= 90 } ?? false
+            if let event = closing.last(where: { ($0.end ?? .distantPast) > previous && ($0.end ?? .distantFuture) <= now }),
+               let end = event.end, now.timeIntervalSince(end) < 5 {
+                decision.ruleIDs.append(event.ruleID)
+                decision.resume = true
+                decision.openMode = event.mode
+            }
             resumeEligible = false
         }
+        if decision.mustOff || deadlineDue { decision.openMode = nil }
         if current.isEmpty { suppressUntilIdle = false }
         initialEvaluation = false
         previous = now
@@ -264,13 +353,17 @@ struct ScheduleEngine {
         formatter.timeZone = calendar.timeZone
         formatter.dateFormat = "M/d EEE HH:mm"
         let current = active(now: now, calendar: calendar)
-        if let end = current.compactMap(\.end).max() {
-            return "通勤至 \(formatter.string(from: end))，\(resumeEligible ? "结束后开启" : "结束后保持关闭")"
+        var candidates = occurrences(now: now, calendar: calendar).filter { $0.start > now }.map {
+            ($0.start, ($0.startsOn ? "尝试开启" : "关闭") + $0.mode.title)
         }
-        var candidates = occurrences(now: now, calendar: calendar).filter { $0.start > now }.map { ($0.start, "通勤") }
-        if let deadline { candidates.append((deadline, "定时")) }
-        guard let next = candidates.min(by: { $0.0 < $1.0 }) else { return "未设置自动关闭" }
-        return "将在 \(formatter.string(from: next.0)) 恢复正常休眠（\(next.1)）"
+        for event in current {
+            if let end = event.end, event.startsOn || resumeEligible {
+                candidates.append((end, (event.startsOn ? "关闭" : "尝试开启") + event.mode.title))
+            }
+        }
+        if let deadline { candidates.append((deadline, "关闭合盖档")) }
+        guard let next = candidates.min(by: { $0.0 < $1.0 }) else { return "暂无待执行的计划" }
+        return "\(formatter.string(from: next.0)) \(next.1)"
     }
 }
 

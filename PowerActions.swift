@@ -4,6 +4,14 @@ import IOKit.pwr_mgt
 enum ImmediatePowerAction: Int, CaseIterable {
     case sleep, displaySleep, displayThenSleep
 
+    var symbol: String {
+        switch self {
+        case .sleep: "moon.zzz"
+        case .displaySleep: "display"
+        case .displayThenSleep: "moon.stars"
+        }
+    }
+
     var title: String {
         switch self {
         case .sleep: "立即休眠"

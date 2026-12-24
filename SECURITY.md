@@ -31,3 +31,7 @@ sudo /usr/bin/pmset -a disablesleep 0
 ## 构建签名
 
 `./build.sh` 生成本地 ad-hoc 签名。Apple Developer ID 签名、公证和 Gatekeeper 分发验证是独立步骤。源码构建获取锁定的 SwiftPM 依赖，运行中的应用使用本机系统接口与本地文件。
+
+## 本机诊断日志
+
+应用将电源操作、会话时间和显示器状态等事件写入 `~/Library/Logs/Sleepless Hardened/`。日志达到 2 MiB 时轮换，保留当前文件和最近两份历史文件。提交问题时请先检查要分享的片段。

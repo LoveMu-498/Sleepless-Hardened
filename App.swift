@@ -86,7 +86,7 @@ private func makeCupGlyph(_ glyph: SleepGlyph) -> NSImage {
     return composed
 }
 
-private let brandAccent = NSColor(srgbRed: 139/255.0, green: 92/255.0, blue: 246/255.0, alpha: 1)
+let brandAccent = NSColor(srgbRed: 139/255.0, green: 92/255.0, blue: 246/255.0, alpha: 1)
 
 private final class GlassTintView: NSView {
     override var wantsUpdateLayer: Bool { true }
@@ -112,7 +112,6 @@ private final class GlassTintView: NSView {
 
 private final class CardView: NSView {
     var active = false { didSet { if active != oldValue { needsDisplay = true } } }
-    var caution = false { didSet { if caution != oldValue { needsDisplay = true } } }
     var radius: CGFloat = 14
     override var wantsUpdateLayer: Bool { true }
 
@@ -123,10 +122,10 @@ private final class CardView: NSView {
 
     override func updateLayer() {
         let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let previousFill = layer?.presentation()?.backgroundColor
         if active {
-            let accent = caution ? NSColor.systemOrange : brandAccent
-            layer?.backgroundColor = accent.withAlphaComponent(dark ? 0.18 : 0.10).cgColor
-            layer?.borderColor = accent.withAlphaComponent(dark ? 0.60 : 0.42).cgColor
+            layer?.backgroundColor = brandAccent.withAlphaComponent(dark ? 0.18 : 0.10).cgColor
+            layer?.borderColor = brandAccent.withAlphaComponent(dark ? 0.60 : 0.42).cgColor
             layer?.borderWidth = 1
         } else {
             layer?.backgroundColor = (dark ? NSColor.white.withAlphaComponent(0.06)
@@ -134,6 +133,13 @@ private final class CardView: NSView {
             layer?.borderColor = (dark ? NSColor.white.withAlphaComponent(0.08)
                                        : NSColor.black.withAlphaComponent(0.06)).cgColor
             layer?.borderWidth = 1
+        }
+        if let previousFill, previousFill != layer?.backgroundColor,
+           !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            let fade = CABasicAnimation(keyPath: "backgroundColor")
+            fade.fromValue = previousFill
+            fade.duration = 0.22
+            layer?.add(fade, forKey: "backgroundColor")
         }
         layer?.cornerRadius = radius
         layer?.cornerCurve = .continuous
@@ -146,7 +152,10 @@ private final class PopoverDisclosure: NSView {
     private var height: NSLayoutConstraint!
     var expanded = false
 
-    init(_ content: NSView) {
+    private let topInset: CGFloat
+
+    init(_ content: NSView, topInset: CGFloat = 0) {
+        self.topInset = topInset
         self.content = content
         super.init(frame: .zero)
         wantsLayer = true
@@ -159,7 +168,7 @@ private final class PopoverDisclosure: NSView {
             height,
             content.leadingAnchor.constraint(equalTo: leadingAnchor),
             content.trailingAnchor.constraint(equalTo: trailingAnchor),
-            content.topAnchor.constraint(equalTo: topAnchor),
+            content.topAnchor.constraint(equalTo: topAnchor, constant: topInset),
         ])
     }
 
@@ -169,7 +178,7 @@ private final class PopoverDisclosure: NSView {
     func measureTarget() -> CGFloat {
         guard expanded else { return 0 }
         content.isHidden = false
-        return ceil(content.fittingSize.height)
+        return topInset + ceil(content.fittingSize.height)
     }
 
     func setHeight(_ value: CGFloat) {
@@ -185,7 +194,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var powerActionTask: Task<Void, Error>?
     private let powerShortcuts = PowerShortcuts()
     private let settings = SleeplessSettingsModel()
-    private lazy var settingsWindow = makeSettingsWindow()
+    private var settingsWindow: NSWindowController?
     private var observedDisplaySleep = false
     private var timer: Timer?
     private let onGlyph = makeCupGlyph(.on)
@@ -194,6 +203,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let temporaryGlyph = makeCupGlyph(.temporary)
     private let displayGlyph = makeCupGlyph(.display)
     private let temporary = TemporaryWake()
+    private var session = WakeSession()
+    private lazy var alerts = WakeNotifications()
+    private var unlimitedPending = false
+    private var startingUnlimited = false
+    private var unlimited = false
+    private var displaysAsleep = false
+    private var opening = false
+    private var lastState = ""
+    private var endMessage: String?
+    private var previousPlan = ""
+    private let log = EventLog.shared
+
+    private func snapshot(_ cause: String) {
+        let power = BatteryPower.read()
+        log.record(cause, ["mode": activeMode?.title ?? "off", "sleepDisabled": sleepState.reportValue,
+                           "assertion": temporary.id.map(String.init) ?? "none",
+                           "lidClosed": lidWarning?.lidClosed.map(String.init) ?? "unknown",
+                           "battery": power?.percent.map(String.init) ?? "unknown",
+                           "onBattery": power.map { String($0.onBattery) } ?? "unknown"])
+        log.displays(cause)
+    }
+
+    private func observeSession(manualEnd: Bool = false) {
+        guard sleepState != .unknown else {
+            if lastState != "unknown" { log.record("state.unknown"); lastState = "unknown" }
+            return
+        }
+        let now = Date()
+        if activeMode != nil {
+            if unlimitedPending, !startingUnlimited {
+                unlimitedPending = false
+                renderedPreferences = nil
+            }
+            alerts.authorize()
+            if isOn, engine.deadline == nil, !unlimited, !engine.pendingOff {
+                engine.deadline = session.defaultEnd(now)
+                persistDeadline()
+            }
+        }
+        if let message = session.observe(active: activeMode != nil, until: liveWakeConditions?.deadline, now: now) {
+            log.record(activeMode == nil ? "session.end" : "session.reminder", ["message": message])
+            // A direct stop has its own cue. Automatic endings still use the notification sound.
+            notify(activeMode == nil ? endMessage ?? message : message, sound: !manualEnd || activeMode != nil)
+        }
+        if activeMode == nil, unlimited {
+            unlimited = false
+            renderedPreferences = nil
+        }
+        endMessage = nil
+        let key = [activeMode?.title ?? "off", sleepState.reportValue,
+                   liveWakeConditions?.deadline.map { String($0.timeIntervalSince1970) } ?? "none",
+                   liveWakeConditions?.batteryLimit.map(String.init) ?? "none"].joined(separator: "/")
+        if key != lastState {
+            log.record("state", ["previous": lastState, "current": key])
+            lastState = key
+        }
+    }
     private var temporaryError: String?
     private let popover = NSPopover()
     private var mainCard: CardView!
@@ -204,22 +270,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var disclosureAnimation: Timer?
     private var popoverAnimationBeforeDisclosure: Bool?
     private let modePicker = WakeModePickerModel()
-    private var modeSound: NSSound?
+    private let sounds = InteractionSounds.shared
     private var conditionsButton: NSView!
     private let conditionsModel = WakeDisclosureModel()
-    private var confirmationMessage: NSTextField!
-    private var confirmationButton: NSButton!
-    private var confirmationCard: CardView!
+    private var pickerHeight: NSLayoutConstraint!
+    private var statusTitle: NSView!
+    private var statusDisclosure: PopoverDisclosure!
     private var sessionStatus: NSTextField!
     private var inlineError: NSTextField!
     private var inlineErrorMessage: String?
-    private var safetyCard: CardView!
+    private var safetyDisclosure: PopoverDisclosure!
     private var safetyMessage: NSTextField!
     private var safetyCancel: NSButton!
     private var safetyResolve: NSButton!
     private let plansModel = WakeDisclosureModel()
     private let weeklyEditor = WeeklyPlanEditorModel()
-    private var editorOriginal: Data?
     private var lastRenderedConditions: WakeEndConditions?
     private var wakePreferences = WakePreferences.defaults
     private var renderedPreferences: WakePreferences?
@@ -240,6 +305,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private var engine = ScheduleEngine()
     private var lidWarning: LidWarningMonitor?
+    private var pendingTemporaryStop: WakeMode?
     private var scheduleTicker: Timer?
     private var lastConfigData: Data?
     private var configError: String?
@@ -254,6 +320,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        NSApp.mainMenu = makeApplicationMenu()
         batteryFloorPercent = min(max((UserDefaults.standard.object(forKey: floorKey) as? Int) ?? floorDefault, floorMin), floorMax)
         if let data = UserDefaults.standard.data(forKey: wakePreferencesKey),
            let saved = try? JSONDecoder().decode(WakePreferences.self, from: data) {
@@ -276,6 +343,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.behavior = .applicationDefined   // app-managed dismissal (no transient close/reopen flicker)
         popover.delegate = self
 
+        log.record("launch", ["build": EventLog.build, "os": ProcessInfo.processInfo.operatingSystemVersionString])
+        temporary.trace = { EventLog.shared.record($0, $1) }
         lidWarning = LidWarningMonitor()
         initializeSchedules()
         powerShortcuts.start { [weak self] action, key in
@@ -294,7 +363,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(scheduleWake), name: NSWorkspace.didWakeNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(systemWillSleep), name: NSWorkspace.willSleepNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(displaysSlept), name: NSWorkspace.screensDidSleepNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(displaysWoke), name: NSWorkspace.screensDidWakeNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(displayChange), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         scheduleTick()
+        snapshot("startup")
     }
 
     // MARK: - Menu bar content
@@ -320,9 +392,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             glassTint.topAnchor.constraint(equalTo: root.topAnchor),
             glassTint.bottomAnchor.constraint(equalTo: root.bottomAnchor),
         ])
-        let mark = NSImageView(image: onGlyph)
+        // The header cup is decorative. The status item's image carries live state.
+        let mark = NSImageView(image: makeCupGlyph(.on))
+        mark.image?.accessibilityDescription = nil
         mark.contentTintColor = brandAccent
         mark.setAccessibilityElement(false)
+        mark.cell?.setAccessibilityElement(false)
         let title = makeLabel("Sleepless", font: .systemFont(ofSize: 15, weight: .semibold), color: .labelColor)
         let quitControl = makeWakeQuitControl(model: modePicker) { [weak self] in self?.quit() }
         let settingsButton = NSButton(
@@ -330,7 +405,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             target: self, action: #selector(openSettingsFromMenu)
         )
         settingsButton.bezelStyle = .accessoryBarAction
-        settingsButton.toolTip = "Sleepless 设置"
+        settingsButton.toolTip = "Sleepless 设置（⌘,）"
         settingsButton.setAccessibilityLabel("设置")
         let header = horizontalStack([mark, title, NSView(), settingsButton, quitControl], spacing: 7)
 
@@ -338,40 +413,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         safetyCancel = actionButton("取消", #selector(dismissSafetyPrompt))
         safetyResolve = actionButton("恢复休眠", #selector(resolveSafetyPrompt))
         let safetyActions = horizontalStack([NSView(), safetyCancel, safetyResolve])
-        safetyCard = makeCard([safetyMessage, safetyActions], filling: [safetyMessage, safetyActions])
+        let safetyCard = makeCard([safetyMessage, safetyActions], filling: [safetyMessage, safetyActions])
         safetyCard.active = true
-        safetyCard.isHidden = true
+        // Reveal the gap with the card so the first frame doesn't jump.
+        let sectionSpacing: CGFloat = 10
+        safetyDisclosure = PopoverDisclosure(safetyCard, topInset: sectionSpacing)
 
         let statusHeader = makeWakeStatus(model: modePicker) { [weak self] in self?.endWakeSession() }
         statusHeader.heightAnchor.constraint(equalToConstant: 30).isActive = true
-        let selector = makeWakeModePicker(model: modePicker) { [weak self] mode in
+        let selector = makeWakeModePicker(model: modePicker, select: { [weak self] mode in
             self?.requestModeChange(to: mode)
-        }
-        selector.heightAnchor.constraint(equalToConstant: 54).isActive = true
-
-        confirmationMessage = wrappedLabel("", color: .labelColor)
-        confirmationButton = actionButton("确认", #selector(confirmModeChange))
-        let cancel = actionButton("取消", #selector(cancelModeChange))
-        let confirmActions = horizontalStack([NSView(), cancel, confirmationButton])
-        confirmationCard = makeCard([confirmationMessage, confirmActions], filling: [confirmationMessage, confirmActions])
-        confirmationCard.active = true
-        confirmationCard.caution = true
-        confirmationCard.radius = 12
-        confirmationCard.isHidden = true
+        }, cancel: { [weak self] in self?.cancelModeChange() },
+           confirm: { [weak self] in self?.confirmModeChange() })
+        pickerHeight = selector.heightAnchor.constraint(equalToConstant: WakePickerSize.closed)
+        pickerHeight.isActive = true
 
         sessionStatus = wrappedLabel("")
         sessionStatus.maximumNumberOfLines = 0
-        sessionStatus.isHidden = true
+        statusTitle = makeWakeTitle(model: modePicker)
+        statusTitle.translatesAutoresizingMaskIntoConstraints = false
+        sessionStatus.addSubview(statusTitle)
+        NSLayoutConstraint.activate([
+            statusTitle.leadingAnchor.constraint(equalTo: sessionStatus.leadingAnchor, constant: wakeRowInset),
+            statusTitle.topAnchor.constraint(equalTo: sessionStatus.topAnchor),
+        ])
+        statusDisclosure = PopoverDisclosure(sessionStatus)
         conditionsButton = makeWakeDisclosureButton(model: conditionsModel, title: "结束条件", symbol: "clock") {
             [weak self] in self?.toggleEndConditions()
         }
         conditionsButton.heightAnchor.constraint(equalToConstant: 30).isActive = true
         endForm = WakeSettingsView()
         endForm.onSizeChange = { [weak self] in self?.updateDisclosureHeights() }
-        endForm.onEdit = { [weak self] edit in try self?.commitWakeEdit(edit) }
+        endForm.onEdit = { [weak self] edit in
+            try EventLog.$operation.withValue(UUID().uuidString) {
+                self?.log.record("menu.conditions")
+                try self?.commitWakeEdit(edit)
+            }
+        }
+        endForm.onUnlimited = { [weak self] in
+            try EventLog.$operation.withValue(UUID().uuidString) { try self?.allowUnlimited() }
+        }
         endForm.onError = { [weak self] error in self?.showInlineError(error) }
         conditionsDisclosure = PopoverDisclosure(endForm)
-        let modeContent: [NSView] = [statusHeader, selector, confirmationCard, sessionStatus, conditionsButton, conditionsDisclosure]
+        let modeContent: [NSView] = [statusHeader, selector, statusDisclosure, conditionsButton, conditionsDisclosure]
         mainCard = makeCard(modeContent, filling: modeContent, spacing: 7)
         mainCard.radius = 24
 
@@ -379,6 +463,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                                                     warning: "检查每周计划") { [weak self] in self?.togglePlans() }
         plansButton.heightAnchor.constraint(equalToConstant: 30).isActive = true
         countdownLabel = wrappedLabel("")
+        countdownLabel.maximumNumberOfLines = 0
+        countdownLabel.lineBreakMode = .byWordWrapping
         skipPlanButton = actionButton("跳过计划", #selector(skipSchedule))
         let managePlanButton = makeManagePlansButton { [weak self] in self?.openSettings(page: .plans) }
         managePlanButton.heightAnchor.constraint(equalToConstant: 30).isActive = true
@@ -398,10 +484,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         inlineError.lineBreakMode = .byWordWrapping
         inlineError.isHidden = inlineErrorMessage == nil
 
-        let content = NSStackView(views: [header, safetyCard, mainCard, plansSection, inlineError])
+        let content = NSStackView(views: [header, safetyDisclosure, mainCard, plansSection, inlineError])
         content.orientation = .vertical
         content.alignment = .leading
-        content.spacing = 10
+        content.spacing = sectionSpacing
+        content.setCustomSpacing(0, after: header)
         content.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(content)
         NSLayoutConstraint.activate([
@@ -415,7 +502,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             header.heightAnchor.constraint(equalToConstant: 30),
             quitControl.widthAnchor.constraint(equalToConstant: 30),
             quitControl.heightAnchor.constraint(equalToConstant: 30),
-        ] + [header, safetyCard, mainCard, plansSection, inlineError].map { $0.widthAnchor.constraint(equalTo: content.widthAnchor) })
+        ] + [header, safetyDisclosure, mainCard, plansSection, inlineError].map { $0.widthAnchor.constraint(equalTo: content.widthAnchor) })
 
         let controller = NSViewController()
         controller.view = root
@@ -445,26 +532,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func updateDisclosureHeights(animated: Bool = true) {
-        guard let conditionsDisclosure, let plansDisclosure else { return }
-        let drawers = [conditionsDisclosure, plansDisclosure]
-        let targets = drawers.map { $0.measureTarget() }
-        let starts = drawers.map(\.displayedHeight)
+        guard let conditionsDisclosure, let plansDisclosure, let statusDisclosure, let safetyDisclosure else { return }
+        let drawers = [conditionsDisclosure, plansDisclosure, statusDisclosure, safetyDisclosure]
+        let targetHeight = pendingModeChange == nil ? WakePickerSize.closed : WakePickerSize.open
+        let targets = drawers.map { $0.measureTarget() } + [targetHeight]
+        let starts = drawers.map(\.displayedHeight) + [pickerHeight.constant]
         if animated, disclosureAnimation != nil, disclosureTargets == targets { return }
         disclosureAnimation?.invalidate()
         disclosureAnimation = nil
         disclosureTargets = targets
 
-        guard animated, popover.isShown, starts != targets,
+        guard animated, modePicker.isPopoverVisible, popover.isShown, starts != targets,
               !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
             finishDisclosureAnimation(drawers, at: targets)
             return
         }
 
-        // Both clipped sections and the anchored popover follow the same progress.
+        // The picker and clipped sections share the top-anchored popover transition.
         if popoverAnimationBeforeDisclosure == nil { popoverAnimationBeforeDisclosure = popover.animates }
         popover.animates = false
+        let statusOpacity = statusDisclosure.alphaValue
+        let targetOpacity: CGFloat = statusDisclosure.expanded ? 1 : 0
+        let safetyOpacity = safetyDisclosure.alphaValue
+        let safetyTarget: CGFloat = safetyDisclosure.expanded ? 1 : 0
         let started = ProcessInfo.processInfo.systemUptime
-        let duration = 0.23
+        let duration = pickerHeight.constant == targetHeight ? 0.23 : 0.29
         let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
             MainActor.assumeIsolated {
                 guard let self else { timer.invalidate(); return }
@@ -476,6 +568,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     for (index, view) in drawers.enumerated() {
                         view.setHeight(starts[index] + (targets[index] - starts[index]) * eased)
                     }
+                    statusDisclosure.alphaValue = statusOpacity + (targetOpacity - statusOpacity) * eased
+                    self.safetyDisclosure.alphaValue = safetyOpacity + (safetyTarget - safetyOpacity) * eased
+                    self.pickerHeight.constant = starts[drawers.count] + (targetHeight - starts[drawers.count]) * eased
                     self.resizePopover()
                 }
             }
@@ -487,11 +582,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func finishDisclosureAnimation(_ drawers: [PopoverDisclosure], at heights: [CGFloat]) {
         disclosureAnimation?.invalidate()
         disclosureAnimation = nil
+        statusDisclosure.alphaValue = statusDisclosure.expanded ? 1 : 0
+        // AppKit paints focus rings outside the clipping layer.
+        let focusCancel = safetyPrompt == .exitSession && safetyDisclosure.alphaValue < 1
+        safetyDisclosure.alphaValue = safetyDisclosure.expanded ? 1 : 0
+        pickerHeight.constant = heights[drawers.count]
         for (view, height) in zip(drawers, heights) { view.setHeight(height) }
         resizePopover()
+        if focusCancel { safetyCancel.window?.makeFirstResponder(safetyCancel) }
         if let saved = popoverAnimationBeforeDisclosure {
             popover.animates = saved
             popoverAnimationBeforeDisclosure = nil
+        }
+        // Retain the previous selection and prompt until the panel has folded back.
+        if pendingModeChange == nil, modePicker.pending != nil {
+            modePicker.finishConfirmation(activeMode)
+            renderSession()
+            updateDisclosureHeights()
         }
     }
 
@@ -548,7 +655,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             return
         }
         guard powerActionTask == nil else { return }
-        if popover.isShown { closePopover() } else { openPopover() }
+        if popover.isShown {
+            closePopover()
+        } else {
+            openPopover()
+        }
+    }
+
+    // Accessory apps still use the main menu for local key equivalents.
+    private func makeApplicationMenu() -> NSMenu {
+        let menu = NSMenu()
+        func submenu(_ title: String) -> NSMenu {
+            let child = NSMenu(title: title)
+            menu.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = child
+            return child
+        }
+
+        let app = submenu("Sleepless")
+        app.addItem(withTitle: "设置…", action: #selector(openSettingsFromMenu), keyEquivalent: ",").target = self
+        app.addItem(.separator())
+        app.addItem(withTitle: "退出 Sleepless", action: #selector(quit), keyEquivalent: "q").target = self
+
+        let window = submenu("窗口")
+        window.addItem(withTitle: "关闭窗口", action: #selector(closeCurrentWindow), keyEquivalent: "w").target = self
+
+        let edit = submenu("编辑")
+        edit.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        return menu
+    }
+
+    @objc private func closeCurrentWindow() {
+        // An application-defined popover can be visible without becoming the key window.
+        if popover.isShown {
+            closePopover()
+        } else {
+            NSApp.keyWindow?.performClose(nil)
+        }
     }
 
     private func makePowerMenu() -> NSMenu {
@@ -556,6 +704,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         menu.autoenablesItems = false
         for action in ImmediatePowerAction.allCases {
             let item = NSMenuItem(title: action.title, action: #selector(selectPowerAction(_:)), keyEquivalent: "")
+            item.image = NSImage(systemSymbolName: action.symbol, accessibilityDescription: nil)
             item.tag = action.rawValue
             item.target = self
             menu.addItem(item)
@@ -569,7 +718,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             guard item.action == #selector(selectPowerAction(_:)),
                   let action = ImmediatePowerAction(rawValue: item.tag) else { continue }
             item.isEnabled = powerActionTask == nil
-            var details: [String] = action == .displaySleep ? ["Mac 可能继续运行"] : []
+            var details: [String] = []
+            if action == .displaySleep {
+                details.append(activeMode == .display ? "转为熄屏档，Mac 可能继续运行" : "Mac 可能继续运行")
+            } else if sleepState == .unknown {
+                details.append("需先确认系统休眠状态")
+            } else if let mode = activeMode {
+                details.append("结束「\(mode.title)」")
+            }
             if let shortcut = powerShortcuts.activeShortcut(for: action) {
                 details.append(shortcut.description)
             }
@@ -583,6 +739,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         case menu
         case hotKey(CGKeyCode)
         case shortcut
+
+        var interactive: Bool {
+            switch self {
+            case .menu, .hotKey: true
+            case .shortcut: false
+            }
+        }
     }
 
     @objc private func selectPowerAction(_ item: NSMenuItem) {
@@ -603,26 +766,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func beginPowerAction(_ action: ImmediatePowerAction, trigger: PowerActionTrigger) -> Task<Void, Error>? {
-        guard powerActionTask == nil else { return nil }
+        return EventLog.$operation.withValue(UUID().uuidString) {
+            let source: String
+            switch trigger {
+            case .menu: source = "menu"
+            case .hotKey: source = "hotkey"
+            case .shortcut: source = "intent"
+            }
+            log.record("power.request", ["source": source, "action": action.title])
+            return startPowerTask(action, trigger: trigger)
+        }
+    }
+
+    private func startPowerTask(_ action: ImmediatePowerAction, trigger: PowerActionTrigger) -> Task<Void, Error>? {
+        guard powerActionTask == nil else { log.record("power.busy"); return nil }
         let task = Task {
-            defer { powerActionTask = nil }
+            var outcome = "cancelled"
+            defer { log.record("power." + (Task.isCancelled ? "cancelled" : outcome)); powerActionTask = nil }
             switch trigger {
             case .menu:
                 break
             case .hotKey(let key):
                 guard try await PowerKeyRelease.wait(for: key), !powerShortcuts.isSaving else { return }
+                log.record("keyboard.released")
             case .shortcut:
                 guard try await PowerKeyRelease.wait(for: nil) else {
                     throw ScheduleError("请松开键盘后重试。")
                 }
+                log.record("keyboard.released")
             }
-            try await performPowerAction(action)
+            outcome = "failed"
+            log.record("power.execute")
+            try await performPowerAction(action, trigger: trigger)
+            outcome = "complete"
         }
         powerActionTask = task
         return task
     }
 
-    private func performPowerAction(_ action: ImmediatePowerAction) async throws {
+    private func performPowerAction(_ action: ImmediatePowerAction, trigger: PowerActionTrigger) async throws {
         observedDisplaySleep = false
         var sentDisplayRequest = false
         showInlineError(nil)
@@ -631,10 +813,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             if action == .displaySleep {
                 try prepareForDisplaySleep()
             } else {
-                try prepareForSystemSleep()
+                try prepareForSystemSleep(manualEnd: trigger.interactive)
             }
             if action != .sleep {
+                snapshot("display.request")
                 try await SystemPowerRequests.requestDisplaySleep()
+                log.record("display.commandAccepted")
                 sentDisplayRequest = true
                 try Task.checkCancellation()
             }
@@ -649,6 +833,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             if action != .displaySleep {
                 try Task.checkCancellation()
                 guard readSleepState() == .normal else { throw ScheduleError("系统仍禁止休眠") }
+                log.record("system.request")
                 try SystemPowerRequests.requestSystemSleep()
             }
         } catch is CancellationError {
@@ -666,34 +851,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let now = Date()
         checkTemporary(now: now)
         guard activeMode == .display, let conditions = temporary.conditions else { return }
-        try temporary.apply(conditions, mode: .idle, now: now)
+        try temporary.apply(conditions, mode: .idle, now: now, unlimited: unlimited)
         temporaryError = nil
         applyUI(.normal)
     }
 
-    private func prepareForSystemSleep() throws {
+    private func prepareForSystemSleep(manualEnd: Bool) throws {
         engine.suppressResume()
-        try stopTemporary()
-        if readSleepState() != .normal { try stopClamshell() }
+        try stopTemporary(manualEnd: manualEnd)
+        if readSleepState() != .normal { try stopClamshell(manualEnd: manualEnd) }
         cancelKeepAwakeTimer()
         applyUI(.normal)
     }
 
-    @objc private func displaysSlept() { observedDisplaySleep = true }
+    @objc private func displaysSlept() {
+        observedDisplaySleep = true
+        displaysAsleep = true
+        endForm?.cancelTimerInteraction()
+        modePicker.isPopoverVisible = false
+        if disclosureAnimation != nil { updateDisclosureHeights(animated: false) }
+        snapshot("display.sleep")
+    }
+
+    @objc private func displaysWoke() {
+        snapshot("display.wake")
+        guard displaysAsleep else { return }
+        displaysAsleep = false
+        modePicker.isPopoverVisible = popover.isShown
+        applyUI(sleepState)
+    }
+
+    @objc private func displayChange() { snapshot("display.configuration") }
 
     @objc private func systemWillSleep() {
+        snapshot("system.willSleep")
         powerShortcuts.resetPresses()
         powerActionTask?.cancel()
     }
 
     private func openPopover() {
         guard let button = statusItem.button else { return }
+        opening = true
+        defer { opening = false }
         refresh()                              // sync switch/caption to TRUE state before showing
         preparePopoverContent()
         popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         NSApp.activate(ignoringOtherApps: true)
+        log.record("popover.open")
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        modePicker.isPopoverVisible = popover.isShown
+        modePicker.isPopoverVisible = !displaysAsleep && popover.isShown
         popover.contentViewController?.view.window?.makeKey()
         scheduleTick()
         updateCountdownLabel()
@@ -713,9 +919,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func finishPopoverDismissal() {
-        if modePicker.isPopoverVisible { modePicker.isPopoverVisible = false }
-        updateDisclosureHeights(animated: false)
+        endForm?.cancelTimerInteraction()
+        if unlimitedPending {
+            unlimitedPending = false
+            renderedPreferences = nil
+            endForm?.showUnlimited(false)
+        }
+        if modePicker.isPopoverVisible {
+            log.record("popover.close")
+            modePicker.isPopoverVisible = false
+        }
         if pendingModeChange != nil { cancelModeChange() }
+        updateDisclosureHeights(animated: false)
         if safetyPrompt == .exitSession || safetyPrompt == .exit { dismissSafetyPrompt() }
         if let monitor = clickMonitor { NSEvent.removeMonitor(monitor); clickMonitor = nil }
     }
@@ -732,7 +947,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             cancelModeChange()
         } else if request.needsConfirmation {
             pendingModeChange = request
-            playModeSound(.clamshell)
             updateWakeControls()
         } else {
             pendingModeChange = nil
@@ -740,13 +954,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    @objc private func cancelModeChange() {
+    private func cancelModeChange() {
         pendingModeChange = nil
         showInlineError(nil)
         updateWakeControls()
     }
 
-    @objc private func confirmModeChange() {
+    private func confirmModeChange() {
         guard let request = pendingModeChange else { return }
         refresh()
         guard request == pendingModeChange, request.from == activeMode else { return }
@@ -754,13 +968,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func runModeChange(_ request: WakeModeChange) {
+        EventLog.$operation.withValue(UUID().uuidString) {
+            log.record("menu.mode", ["target": request.to?.title ?? "off"])
+            commitMode(request)
+        }
+    }
+
+    private func commitMode(_ request: WakeModeChange) {
         do {
+            if request.to == nil { engine.suppressResume() }
             let prior = liveWakeConditions
             // An unrestricted clamshell session can still start a temporary session with saved limits.
             let switchingToTemporary = request.to == .display || request.to == .idle
-            let useSaved = prior == nil || (switchingToTemporary && prior?.deadline == nil && prior?.batteryLimit == nil)
-            let conditions = try request.to == nil ? nil : (useSaved ? wakePreferences.conditions(now: Date()) : prior)
-            let timer = useSaved ? wakePreferences.timer : preferredTimer(for: prior?.deadline)
+            let useSaved = prior == nil || (!unlimited && switchingToTemporary && prior?.deadline == nil && prior?.batteryLimit == nil)
+            startingUnlimited = unlimitedPending
+            defer { startingUnlimited = false }
+            var conditions = try request.to == nil || unlimitedPending ? nil : (useSaved ? wakePreferences.conditions(now: Date()) : prior)
+            if unlimitedPending, prior == nil, request.to != nil {
+                conditions = WakeEndConditions(deadline: nil, batteryLimit: wakePreferences.batteryLimit)
+            }
+            let timer = unlimitedPending || unlimited ? WakeTimerChoice.off : (useSaved ? wakePreferences.timer : preferredTimer(for: prior?.deadline))
             switch (request.to, conditions) {
             case (.clamshell, let conditions?):
                 try validateClamshellConditions(conditions)
@@ -774,27 +1001,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 activeTimerChoice = (timer, conditions.deadline)
             case (let mode?, let conditions?):
                 if request.from == .clamshell {
-                    try temporary.start(conditions, mode: mode)
+                    try temporary.start(conditions, mode: mode, unlimited: unlimited || startingUnlimited)
                     do { try stopClamshell() }
                     catch {
                         try? stopTemporary()
                         throw error
                     }
                 } else if temporary.mode != nil {
-                    try temporary.apply(conditions, mode: mode)
+                    try temporary.apply(conditions, mode: mode, unlimited: unlimited)
                 } else {
                     try startTemporary(conditions, mode: mode)
                 }
                 temporaryError = nil
                 activeTimerChoice = (timer, conditions.deadline)
                 applyUI(sleepState)
-                playModeSound(mode)
             default:
-                if request.from == .clamshell { try stopClamshell() }
-                try stopTemporary()
+                if request.from == .clamshell { try stopClamshell(manualEnd: true) }
+                try stopTemporary(manualEnd: true)
             }
+            if unlimitedPending, request.to != nil {
+                unlimited = true
+                unlimitedPending = false
+                renderedPreferences = nil
+            }
+            observeSession()
             cancelModeChange()
+            sounds.play(request.to.map(InteractionCue.mode) ?? .end)
         } catch {
+            log.record("menu.failed")
             if activeMode == nil {
                 if wakePreferences.timer == .off, wakePreferences.batteryLimit == nil {
                     conditionsDisclosure.expanded = true
@@ -807,16 +1041,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    private func playModeSound(_ mode: WakeMode) {
-        modeSound?.stop()
-        modeSound = NSSound(contentsOfFile: "/System/Library/Sounds/\(mode.systemSound).aiff", byReference: true)
-        modeSound?.volume = mode.soundVolume
-        modeSound?.play()
-    }
-
     private func toggleEndConditions() {
         conditionsDisclosure.expanded.toggle()
-        if !conditionsDisclosure.expanded { endForm.moveFocusBeforeHiding(to: conditionsButton) }
+        if !conditionsDisclosure.expanded {
+            endForm.cancelTimerInteraction()
+            endForm.moveFocusBeforeHiding(to: conditionsButton)
+        }
         updateWakeControls()
     }
 
@@ -829,6 +1059,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return deadline.map(WakeTimerChoice.until) ?? .off
     }
 
+    private func allowUnlimited() throws {
+        log.record("menu.unlimitedConfirmed")
+        guard !engine.pendingOff else { throw ScheduleError("请等待本次关闭完成。") }
+        if let mode = activeMode, let current = liveWakeConditions {
+            guard sleepState != .unknown else { throw ScheduleError("请先确认当前休眠状态。") }
+            let new = WakeEndConditions(deadline: nil, batteryLimit: current.batteryLimit)
+            guard current.deadline.map({ $0 > Date() }) ?? true else { throw ScheduleError("本次运行已到期。") }
+            if mode == .clamshell { setClamshellConditions(new) }
+            else { try temporary.apply(new, mode: mode, unlimited: true) }
+            unlimited = true
+            activeTimerChoice = (.off, nil)
+        } else {
+            unlimitedPending = true
+        }
+        renderedPreferences = nil
+        observeSession()
+        updateWakeControls()
+    }
+
     private func commitWakeEdit(_ edit: WakeConditionEdit) throws {
         let now = Date()
         var saved = wakePreferences
@@ -836,24 +1085,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if case .timer(let timer) = edit { _ = try timer.deadline(from: now) }
 
         if let mode = activeMode, let current = liveWakeConditions {
-            let conditions = try edit.merged(with: current, now: now)
-            try conditions.validate(now: now, requireEndCondition: mode != .clamshell)
+            var conditions = try edit.merged(with: current, now: now)
+            if case .timer(.off) = edit {
+                conditions = WakeEndConditions(deadline: session.defaultEnd(now), batteryLimit: current.batteryLimit)
+            }
+            if case .timer(.off) = edit, session.defaultEnd(now) <= now {
+                throw ScheduleError("已连续运行满 16 小时，请结束本次运行或指定结束时间。")
+            }
+            try conditions.validate(now: now, requireEndCondition: mode != .clamshell && !unlimited)
             let timer = if case .timer(let selected) = edit { selected } else { preferredTimer(for: current.deadline) }
             if conditions != current {
                 if mode == .clamshell {
                     setClamshellConditions(conditions)
                     checkClamshellBatteryLimit(now: now)
                 } else if let reason = conditions.endReason(now: now, power: conditions.batteryLimit == nil ? nil : BatteryPower.read()) {
+                    endMessage = "保持运行已结束：\(reason)。"
                     try stopTemporary()
-                    notify("保持运行已结束：\(reason)。")
                 } else {
-                    try temporary.apply(conditions, mode: mode)
+                    try temporary.apply(conditions, mode: mode, unlimited: unlimited)
                     temporaryError = nil
                 }
             }
             if activeMode != nil { activeTimerChoice = (timer, conditions.deadline) }
         }
 
+        if case .timer = edit {
+            unlimited = false
+            unlimitedPending = false
+            renderedPreferences = nil
+        }
+        observeSession()
         wakePreferences = saved
         UserDefaults.standard.set(try JSONEncoder().encode(saved), forKey: wakePreferencesKey)
         showInlineError(nil)
@@ -884,12 +1145,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         else { UserDefaults.standard.removeObject(forKey: clamshellLimitKey) }
     }
 
-    private func stopClamshell() throws {
+    private func stopClamshell(manualEnd: Bool = false) throws {
         engine.suppressResume()
         let result = restoreNormalSleep()
         let state = readSleepState()
         if state == .normal { cancelKeepAwakeTimer() }
-        applyUI(state)
+        applyUI(state, manualEnd: manualEnd)
         guard result == .ok, state == .normal else { throw ScheduleError("无法恢复正常休眠，请检查受限授权后重试") }
     }
 
@@ -923,7 +1184,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         b.layer?.add(pulse, forKey: "statePulse")
     }
 
-    @objc private func poll() { refresh() }
+    @objc private func poll() {
+        EventLog.$operation.withValue(UUID().uuidString) { refresh() }
+    }
 
     // MARK: - One-shot settings (weekly plans are independent)
     private func cancelKeepAwakeTimer() {
@@ -932,11 +1195,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func updateCountdownLabel() {
-        guard let countdownLabel else { return }
+        guard !displaysAsleep else { return }
+        if settingsVisible || opening || popover.isShown {
+            let plan = configError != nil ? "配置有误，仍使用上次有效计划"
+                : engine.config.rules.isEmpty ? "暂无计划"
+                : "已启用 \(engine.config.enabledCount) / \(engine.config.rules.count) 条"
+            if settingsVisible, settings.planStatus != plan { settings.planStatus = plan }
+            plansModel.showSummary(plan)
+        }
+        guard opening || popover.isShown, let countdownLabel else { return }
         let text: String
         let help: String
         let hasWeeklyRules = !engine.config.rules.isEmpty
-        let canSkip = (hasWeeklyRules && engine.config.enabled) || engine.deadline != nil
+        let canSkip = engine.config.enabledCount > 0 || (engine.deadline != nil && engine.deadline != session.defaultEnd(Date()))
         let changedActions = skipPlanButton.isHidden == canSkip
         if changedActions { skipPlanButton.isHidden = !canSkip }
         if let configError {
@@ -945,7 +1216,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         } else if engine.deadline == nil, !engine.pendingOff, !hasWeeklyRules {
             text = "暂无每周计划"
             help = text
-        } else if engine.deadline == nil, !engine.pendingOff, !engine.config.enabled {
+        } else if engine.deadline == nil, !engine.pendingOff, engine.config.enabledCount == 0 {
             text = "每周计划已停用"
             help = text
         } else {
@@ -976,6 +1247,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             settings.generalError = "无法更新“登录时启动”。\(error.localizedDescription)"
         }
         settings.loginEnabled = loginItemEnabled()
+        if settings.generalError != nil || settings.loginEnabled != enabled {
+            if SMAppService.mainApp.status == .requiresApproval {
+                settings.generalError = "请在系统设置的“登录项与扩展”中允许 Sleepless 登录时启动。"
+            } else if settings.generalError == nil {
+                settings.generalError = "登录时启动未更改，请在系统设置中检查登录项。"
+            }
+        }
     }
 
     private func loginItemEnabled() -> Bool { SMAppService.mainApp.status == .enabled }
@@ -986,7 +1264,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if isOn { enforceSafetyNets() }
     }
 
-    private func applyUI(_ state: SleepDisabledState) {
+    private func applyUI(_ state: SleepDisabledState, manualEnd: Bool = false) {
         sleepState = state
         let on = isOn
         let temporaryMode = temporary.mode
@@ -996,25 +1274,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if on, let (onBattery, discharging, _) = batteryStatus() {
             armed = onBattery && discharging
         }
-        if let button = statusItem.button {
+        if !displaysAsleep, let button = statusItem.button {
             let newImage: NSImage
             if on { newImage = armed ? armedGlyph : onGlyph }
             else if temporaryMode == .display { newImage = displayGlyph }
             else { newImage = temporaryMode == .idle ? temporaryGlyph : offGlyph }
             if button.image !== newImage {   // state (cup shape) changed -> swap + pulse
+                log.record("menuBar.image", ["mode": activeMode?.title ?? "off", "armed": String(armed)])
                 button.image = newImage
                 pulseStatusItem()
             }
             let label = state == .unknown ? "系统休眠状态未知"
                 : (on ? (armed ? "合盖保持运行，正在使用电池" : "合盖保持运行")
                       : (temporaryMode?.title ?? "Sleepless 已关闭"))
-            button.setAccessibilityLabel(label)
-            button.toolTip = label
+            if button.toolTip != label {
+                button.setAccessibilityLabel(label)
+                button.toolTip = label
+            }
         }
         if !on {
+            if session.started != nil, temporaryMode == nil, engine.deadline != nil {
+                cancelKeepAwakeTimer()
+            }
             setClamshellBatteryLimit(nil)
             if safetyPrompt == .restore { dismissSafetyPrompt() }
         }
+        observeSession(manualEnd: manualEnd)
         updateCountdownLabel()
         updateWakeControls()
     }
@@ -1034,40 +1319,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func updateWakeControls() {
         let actual = liveWakeConditions
+        if !displaysAsleep, settingsVisible { syncSettingsSession() }
         if actual == nil { activeTimerChoice = nil }
-        guard let endForm else { return }
+        lastRenderedConditions = actual
+        guard !displaysAsleep, opening || popover.isShown, let endForm else { return }
         let desired = actual.map {
             WakePreferences(timer: preferredTimer(for: $0.deadline), batteryLimit: $0.batteryLimit)
         } ?? wakePreferences
-        if renderedPreferences != desired {
+        if renderedPreferences != desired || endForm.isUnlimited != (unlimitedPending || unlimited) {
             endForm.show(desired)
+            endForm.showUnlimited(unlimitedPending || unlimited)
             renderedPreferences = desired
         }
-        lastRenderedConditions = actual
-
         let mode = activeMode
         if let request = pendingModeChange, request.from != mode { pendingModeChange = nil }
-        if modePicker.active != mode { modePicker.active = mode }
-        if modePicker.pending != pendingModeChange { modePicker.pending = pendingModeChange }
-        let pending = pendingModeChange != nil
-        confirmationCard.isHidden = !pending
-        if let request = pendingModeChange {
-            if request.to == .clamshell {
-                confirmationMessage.stringValue = "合盖后 Mac 仍会运行。放进包前，请先结束保持运行。"
-                confirmationButton.title = "开启合盖档"
-            } else if let to = request.to {
-                confirmationMessage.stringValue = "切换到「\(to.label)」后，合盖将遵循 macOS 的休眠策略。"
-                confirmationButton.title = "切换到\(to.label)"
-            } else {
-                confirmationMessage.stringValue = "结束后，合盖和闲置都将遵循 macOS 的休眠策略。"
-                confirmationButton.title = "结束合盖档"
-            }
-        }
+        modePicker.sync(active: mode, request: pendingModeChange)
+        if modePicker.pending == nil || pendingModeChange != nil { renderSession() }
         if conditionsModel.expanded != conditionsDisclosure.expanded {
             conditionsModel.expanded = conditionsDisclosure.expanded
         }
-        mainCard.active = mode != nil
-        updateSessionStatus(mode: mode, conditions: actual)
         if safetyPrompt == .exitSession {
             let message = quitConfirmationMessage
             if safetyMessage.stringValue != message { safetyMessage.stringValue = message }
@@ -1076,11 +1346,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         resizePopover()
     }
 
-    private func updateSessionStatus(mode: WakeMode?, conditions: WakeEndConditions?) {
+    private func renderSession() {
+        let mode = modePicker.active
+        conditionsModel.showSummary(mode == nil ? wakePreferences.menuSummary(unlimitedPending: unlimitedPending) : "")
+        let conditions = liveWakeConditions
+        mainCard.active = mode != nil
         var text = mode?.title ?? ""
         var emphasis: [String] = []
         if let mode {
             emphasis.append(mode.title)
+            if unlimited { text += "，本次不限时" }
             let deadline = conditions?.deadline
             if let deadline {
                 let time = deadline.formatted(.dateTime.month().day().hour().minute())
@@ -1090,7 +1365,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             if let battery = conditions?.batteryLimit {
                 let cutoff = "\(battery)%"
                 text += deadline == nil
-                    ? "\n电池供电时，电量降至 \(cutoff) 即结束"
+                    ? "，电池供电时电量降至 \(cutoff) 即结束"
                     : "\n电池供电时，电量先降至 \(cutoff) 则结束"
                 emphasis.append(cutoff)
             }
@@ -1102,12 +1377,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if let error = temporaryError {
             text = text.isEmpty ? error : "\(text)\n\(error)"
         }
+        statusDisclosure.expanded = !text.isEmpty
+        guard !text.isEmpty else { return }
         if sessionStatus.stringValue != text {
             let paragraph = NSMutableParagraphStyle()
             paragraph.lineBreakMode = .byWordWrapping
+            // NSTextField already pads the text by two points on each side.
+            paragraph.firstLineHeadIndent = wakeRowInset - 2
+            paragraph.headIndent = paragraph.firstLineHeadIndent
             let status = NSMutableAttributedString(string: text, attributes: [
                 .font: NSFont.systemFont(ofSize: 12),
-                .foregroundColor: NSColor.secondaryLabelColor,
+                .foregroundColor: NSColor(name: nil) { appearance in
+                    appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                        ? NSColor.white.withAlphaComponent(0.86)
+                        : NSColor.black.withAlphaComponent(0.74)
+                },
                 .paragraphStyle: paragraph,
             ])
             for keyword in emphasis {
@@ -1117,14 +1401,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     .foregroundColor: NSColor.labelColor,
                 ], range: range)
             }
+            // Keep one accessible sentence and reserve the exact width of its animated prefix.
+            statusTitle.isHidden = emphasis.isEmpty
+            if let mode, !emphasis.isEmpty {
+                status.addAttribute(.foregroundColor, value: NSColor.clear,
+                                    range: NSRange(location: 0, length: mode.title.utf16.count))
+            }
             sessionStatus.attributedStringValue = status
-            sessionStatus.toolTip = text.isEmpty ? nil : text
+            sessionStatus.toolTip = text
         }
-        sessionStatus.isHidden = text.isEmpty
     }
 
     private func endLimitDescriptions(_ conditions: WakeEndConditions) -> [String] {
         var limits: [String] = []
+        if unlimited { limits.append("本次不限时") }
         if let deadline = conditions.deadline {
             limits.append("至 \(deadline.formatted(.dateTime.month().day().hour().minute()))")
         }
@@ -1135,25 +1425,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func startTemporary(_ conditions: WakeEndConditions, mode: WakeMode = .idle) throws {
         guard powerActionTask == nil else { throw ScheduleError("正在执行电源操作，请稍后再试") }
         guard readSleepState() == .normal else { throw ScheduleError("系统仍禁止休眠，请先关闭合盖保持运行") }
-        try temporary.start(conditions, mode: mode)
-        if !engine.active(now: Date()).isEmpty { engine.suppressResume() }
+        try temporary.start(conditions, mode: mode, unlimited: unlimited || startingUnlimited)
+        if engine.active(now: Date()).contains(where: { $0.legacy }) { engine.suppressResume() }
         temporaryError = nil
         applyUI(.normal)
     }
 
-    private func stopTemporary() throws {
+    private func stopTemporary(manualEnd: Bool = false) throws {
         guard temporary.conditions != nil else { return }
         try temporary.stop()
         temporaryError = nil
-        applyUI(sleepState)
+        applyUI(sleepState, manualEnd: manualEnd)
     }
 
     private func checkTemporary(now: Date) {
         do {
             if let reason = try temporary.expireIfNeeded(now: now) {
                 temporaryError = nil
+                log.record("temporary.ended", ["reason": reason])
+                endMessage = "临时保持运行已结束：\(reason)。"
                 applyUI(sleepState)
-                notify("临时保持运行已结束：\(reason)。")
             }
         } catch {
             if temporaryError == nil {
@@ -1170,6 +1461,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     @discardableResult
     private func setDisableSleep(_ on: Bool) -> ToggleResult {
+        log.record("clamshell.request", ["enabled": String(on)])
         // sudo -n: never prompt (GUI app has no TTY). The exact argument vector matches the
         // NOPASSWD sudoers grant, so this runs without a password.
         do {
@@ -1208,13 +1500,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func turnOffForSafety(_ successMessage: String) {
+        snapshot("safety.shutdown")
+        log.record("safety.reason", ["reason": successMessage, "floor": String(batteryFloorPercent)])
+        endMessage = successMessage
         let result = setDisableSleep(false)
         userForcedOn = false
         engine.suppressResume()
         applyUI(readSleepState())
-        if result == .ok, !isOn {
-            notify(successMessage)
-        } else {
+        if result != .ok || isOn {
             engine.pendingOff = true
             notify("安全关闭失败，请手动关闭 Sleepless。")
         }
@@ -1247,13 +1540,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     // MARK: - Notification (mirrors Nexus' osascript approach)
-    private func notify(_ message: String) {
-        let script = "display notification \"\(message)\" with title \"Sleepless\" sound name \"Tink\""
-        _ = try? PowerCommand.run("/usr/bin/osascript", ["-e", script])
+    private func notify(_ message: String, sound: Bool = true) {
+        alerts.authorize()
+        alerts.send(message, sound: sound)
     }
 
     // A failed restoration keeps the app running until the user decides in the menu bar.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        log.record("exit.request")
         if exitConfirmed || readSleepState() == .normal { return .terminateNow }
         let result = restoreNormalSleep()
         applyUI(readSleepState())
@@ -1288,25 +1582,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             safetyCancel.title = "取消退出"
             safetyResolve.title = "仍然退出"
         }
-        safetyCard.isHidden = false
-        resizePopover()
-        if prompt == .exitSession { safetyCancel.window?.makeFirstResponder(safetyCancel) }
+        safetyDisclosure.expanded = true
+        updateDisclosureHeights(animated: prompt == .exitSession)
     }
 
     @objc private func dismissSafetyPrompt() {
+        let animate = safetyPrompt == .exitSession
+        if animate, let window = safetyCancel.window,
+           window.firstResponder === safetyCancel || window.firstResponder === safetyResolve {
+            window.makeFirstResponder(nil)
+        }
         safetyPrompt = nil
         modePicker.isConfirmingQuit = false
-        safetyCard.isHidden = true
-        resizePopover()
+        safetyDisclosure.expanded = false
+        updateDisclosureHeights(animated: animate)
     }
 
     @objc private func resolveSafetyPrompt() {
         switch safetyPrompt {
         case .restore:
             do {
-                try stopClamshell()
+                try stopClamshell(manualEnd: true)
                 showInlineError(nil)
                 dismissSafetyPrompt()
+                sounds.play(.end)
             } catch { showInlineError(error) }
         case .exit:
             exitConfirmed = true
@@ -1318,11 +1617,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    private func quit() {
+    @objc private func quit() {
         refresh()
-        if let mode = activeMode {
+        if activeMode != nil {
             cancelModeChange()
-            if mode == .clamshell { playModeSound(.clamshell) }
+            if !popover.isShown { openPopover() }
             showSafetyPrompt(.exitSession)
         } else {
             NSApp.terminate(nil)
@@ -1369,6 +1668,7 @@ extension AppDelegate {
 
     @objc private func scheduleWake() {
         // Wake may coincide with the end of a commute. Do not re-enable into a closed bag.
+        snapshot("system.wake")
         engine.didWake()
         scheduleTick()
     }
@@ -1377,10 +1677,44 @@ extension AppDelegate {
         reloadSchedule()
         let now = Date()
         let decision = engine.evaluate(now: now, temporaryWakeActive: temporary.conditions != nil)
+        EventLog.$operation.withValue(UUID().uuidString) {
+            executeSchedule(decision, now: now)
+        }
+        processCLIRequests()
+        observeSession()
+        updateCountdownLabel()
+        if isOn, lastRenderedConditions?.deadline != engine.deadline { updateWakeControls() }
+    }
+
+    private func executeSchedule(_ decision: ScheduleDecision, now: Date) {
+        // Rule IDs may contain user text. Use the row number in the loaded configuration.
+        let rows = decision.ruleIDs.compactMap { id in
+            engine.config.rules.firstIndex { $0.id == id }.map { String($0 + 1) }
+        }
+        let plan = rows.isEmpty && !decision.mustOff && decision.openMode == nil ? "" :
+            [rows.joined(separator: ","), decision.reason, decision.openMode?.rawValue ?? "", String(decision.resume)].joined(separator: "/")
+        if plan != previousPlan {
+            if !plan.isEmpty { log.record("schedule.decision", ["rules": plan, "closing": decision.closeTemporary.map(\.rawValue).sorted().joined(separator: ",")]) }
+            previousPlan = plan
+        }
+        let previousMode = activeMode
         checkTemporary(now: now)
         checkClamshellBatteryLimit(now: now)
+        if let mode = temporary.mode, pendingTemporaryStop == mode ||
+            decision.closeTemporary.contains(mode == .display ? .display : .idle) {
+            log.record("schedule.close", ["mode": mode.title])
+            do { try stopTemporary(); pendingTemporaryStop = nil }
+            catch {
+                if pendingTemporaryStop == nil { notify("计划关闭失败，将重试。") }
+                pendingTemporaryStop = mode
+            }
+        } else { pendingTemporaryStop = nil }
         if decision.mustOff, now >= nextOffAttempt {
             let actualOn = readSleepState() != .normal
+            if actualOn {
+                endMessage = decision.reason.isEmpty ? "合盖保持运行已结束。" : "\(decision.reason)，已关闭合盖保持运行。"
+                log.record("schedule.shutdown", ["reason": decision.reason])
+            }
             let result: ToggleResult = actualOn ? setDisableSleep(false) : .ok
             let state = readSleepState()
             applyUI(state)
@@ -1388,7 +1722,6 @@ extension AppDelegate {
                 engine.acknowledgeOff()
                 offFailureNotified = false
                 nextOffAttempt = now.addingTimeInterval(5)
-                if actualOn { notify("\(decision.reason)，已关闭合盖保持运行。") }
             } else {
                 engine.pendingOff = true
                 engine.suppressResume()
@@ -1398,18 +1731,62 @@ extension AppDelegate {
                 }
                 nextOffAttempt = now.addingTimeInterval(30)
             }
-        } else if decision.resume, powerActionTask == nil {
+        } else if let mode = decision.openMode, pendingTemporaryStop == nil, previousMode == activeMode {
             do {
-                try requestOn()
-                notify("通勤时段结束，已开启合盖保持运行。")
+                log.record("schedule.open", ["mode": mode.title])
+                try openScheduledMode(mode, until: decision.until)
+                notify("已按计划开启\(mode.title)。")
             } catch {
-                notify("通勤已结束，未自动开启：\(error.localizedDescription)")
+                notify("未按计划开启\(mode.title)：\(error.localizedDescription)")
             }
         }
         persistDeadline()
-        processCLIRequests()
-        updateCountdownLabel()
-        if isOn, lastRenderedConditions?.deadline != engine.deadline { updateWakeControls() }
+    }
+
+    private func openScheduledMode(_ target: PlanMode, until: Date?) throws {
+        guard powerActionTask == nil, configError == nil, !engine.pendingOff,
+              !ProcessInfo.processInfo.isLowPowerModeEnabled else {
+            throw ScheduleError("请检查低电量模式、计划配置和当前电源操作。")
+        }
+        let state = readSleepState()
+        guard state != .unknown else { throw ScheduleError("无法确认系统休眠状态") }
+        if target == .clamshell {
+            let priorDeadline = engine.deadline
+            if until == nil, session.defaultEnd(Date()) <= Date() { throw ScheduleError("本次运行已满 16 小时") }
+            try requestOn(replacingTemporary: true)
+            unlimited = false
+            do { try stopTemporary() }
+            catch {
+                retryUnconfirmedEnableRecovery()
+                throw error
+            }
+            let limit = until ?? session.defaultEnd(Date())
+            engine.deadline = min(priorDeadline ?? limit, limit)
+            persistDeadline()
+        } else {
+            let mode: WakeMode = target == .display ? .display : .idle
+            let conditions = WakeEndConditions(deadline: until ?? session.defaultEnd(Date()), batteryLimit: wakePreferences.batteryLimit ?? batteryFloorPercent)
+            if state == .disabled {
+                // Scheduled switches must never invoke the interactive authorization fallback.
+                try temporary.start(conditions, mode: mode)
+                let result = setDisableSleep(false)
+                let actual = readSleepState()
+                guard result == .ok, actual == .normal else {
+                    try? stopTemporary()
+                    applyUI(actual)
+                    retryUnconfirmedEnableRecovery()
+                    throw ScheduleError("未能确认合盖档已关闭")
+                }
+                cancelKeepAwakeTimer()
+            } else {
+                try temporary.apply(conditions, mode: mode)
+            }
+            temporaryError = nil
+            unlimited = false
+            applyUI(.normal)
+        }
+        observeSession()
+        updateWakeControls()
     }
 
     private func checkClamshellBatteryLimit(now: Date) {
@@ -1425,7 +1802,7 @@ extension AppDelegate {
         guard powerActionTask == nil else { throw ScheduleError("正在执行电源操作，请稍后再试") }
         guard replacingTemporary || temporary.conditions == nil else { throw ScheduleError("请先结束临时保持运行") }
         guard manual || configError == nil else { throw ScheduleError("请先修复配置错误") }
-        guard engine.active(now: Date()).isEmpty else { throw ScheduleError("仍处于通勤关闭时段") }
+        guard !engine.active(now: Date()).contains(where: { !$0.startsOn && $0.mode == .clamshell }) else { throw ScheduleError("仍处于通勤关闭时段") }
         guard !engine.pendingOff, !(engine.deadline.map { $0 <= Date() } ?? false) else {
             throw ScheduleError("到期关闭尚未完成")
         }
@@ -1460,6 +1837,7 @@ extension AppDelegate {
     private func setDeadline(_ date: Date) throws {
         guard date > Date() else { throw ScheduleError("该时间已过去，请明确选择未来日期") }
         try requestOn()
+        unlimited = false
         engine.deadline = date
         updateWakeControls()
         persistDeadline()
@@ -1478,7 +1856,16 @@ extension AppDelegate {
                 let request = try JSONDecoder().decode(CLIRequest.self, from: data)
                 guard request.id == id, request.session == cliSession.id, request.expires > Date(),
                       request.expires.timeIntervalSinceNow <= 10 else { throw ScheduleError("请求过期或不属于本次会话") }
-                reply = CLIReply(ok: true, message: try handleCLI(request))
+                reply = try EventLog.$operation.withValue(id) {
+                    let commands = ["lid-status", "test-warning", "status", "temporary", "stop-temporary", "schedule-list",
+                                    "schedule-import", "on", "off", "for", "until", "cancel", "skip-next"]
+                    log.record("cli.request", ["command": commands.contains(request.command) ? request.command : "unknown"])
+                    do {
+                        let message = try handleCLI(request)
+                        log.record("cli.complete")
+                        return CLIReply(ok: true, message: message)
+                    } catch { log.record("cli.failed"); throw error }
+                }
             } catch { reply = CLIReply(ok: false, message: error.localizedDescription) }
             let response = SchedulePaths.inbox.appendingPathComponent(id + ".reply")
             try? JSONEncoder().encode(reply).write(to: response, options: .atomic)
@@ -1494,10 +1881,10 @@ extension AppDelegate {
             return "已请求播放合盖警告音（试听，不代表检测到危险）。"
         case "status":
             refresh()
-            return "SleepDisabled=\(sleepState.reportValue)\n临时保持运行：\(temporaryDescription ?? "关闭")\n档位：\(activeMode?.title ?? "关闭")\n\(engine.summary())\n每周计划：\(engine.config.enabled ? "启用" : "停用")，\(engine.config.rules.count) 条\n配置：\(SchedulePaths.config.path)" + (configError.map { "\n配置错误：\($0)" } ?? "")
+            return "SleepDisabled=\(sleepState.reportValue)\n临时保持运行：\(temporaryDescription ?? "关闭")\n档位：\(activeMode?.title ?? "关闭")\n\(engine.summary())\n每周计划：已启用 \(engine.config.enabledCount) 条，共\(engine.config.rules.count) 条\n配置：\(SchedulePaths.config.path)" + (configError.map { "\n配置错误：\($0)" } ?? "")
         case "temporary":
             guard let conditions = request.temporary else { throw ScheduleError("缺少临时会话条件") }
-            try startTemporary(conditions)
+            try startTemporary(WakeEndConditions(deadline: conditions.deadline ?? session.defaultEnd(Date()), batteryLimit: conditions.batteryLimit))
             return temporaryDescription ?? "临时保持运行已开启"
         case "stop-temporary":
             try stopTemporary()
@@ -1510,7 +1897,11 @@ extension AppDelegate {
             try data.write(to: SchedulePaths.config, options: .atomic)
             reloadSchedule()
             return "已保存并载入 \(config.rules.count) 条规则；\(engine.summary())"
-        case "on": try requestOn()
+        case "on":
+            try requestOn()
+            unlimited = false
+            engine.deadline = min(engine.deadline ?? .distantFuture, session.defaultEnd(Date()))
+            persistDeadline()
         case "off":
             try stopTemporary()
             engine.suppressResume()
@@ -1535,9 +1926,16 @@ extension AppDelegate {
         case "until":
             guard let value = request.value else { throw ScheduleError("缺少日期时间") }
             try setDeadline(SleeplessCLI.localDate(value))
-        case "cancel": cancelKeepAwakeTimer(); updateWakeControls()
+        case "cancel":
+            if isOn {
+                unlimited = false
+                engine.deadline = session.defaultEnd(Date())
+                persistDeadline()
+            } else { cancelKeepAwakeTimer() }
+            observeSession()
+            updateWakeControls()
         case "skip-next":
-            let result = try engine.skipNext(now: Date())
+            let result = try skipNextPlan()
             persistDeadline()
             return result
         default: throw ScheduleError("不支持的命令")
@@ -1557,9 +1955,21 @@ extension AppDelegate {
         settings.generalError = lidWarning?.play() == true ? nil : "无法播放合盖警告音。"
     }
 
+    private func skipNextPlan() throws -> String {
+        let now = Date()
+        let prior = engine.deadline
+        let result = try engine.skipNext(now: now, protectedDeadline: session.started.map { $0.addingTimeInterval(WakeSession.cap) })
+        if prior != nil, engine.deadline == nil, isOn {
+            engine.deadline = session.defaultEnd(now)
+            observeSession()
+            return "已恢复连续运行 16 小时的默认时限"
+        }
+        return result
+    }
+
     @objc private func skipSchedule() {
         do {
-            _ = try engine.skipNext(now: Date())
+            _ = try skipNextPlan()
             persistDeadline()
             updateCountdownLabel()
             updateWakeControls()
@@ -1569,15 +1979,26 @@ extension AppDelegate {
 
     @objc private func openSettingsFromMenu() { openSettings(page: nil) }
 
+    private var settingsVisible: Bool { settingsWindow?.window?.isVisible == true }
+
+    private func syncSettingsSession() {
+        let session = SettingsSession(mode: activeMode, conditions: liveWakeConditions,
+                                      unknown: sleepState == .unknown, error: temporaryError)
+        if settings.session != session { settings.session = session }
+    }
+
     private func openSettings(page: SettingsPage?) {
         if popover.isShown { closePopover() }
-        if let page { settings.page = page }
+        settings.page = page ?? (settingsVisible ? settings.page : .overview)
+        syncSettingsSession()
         if settings.page == .plans { showWeeklyPlan() }
         settings.loginEnabled = loginItemEnabled()
         settings.batteryFloor = Double(batteryFloorPercent)
         NSApp.activate(ignoringOtherApps: true)
-        settingsWindow.showWindow(nil)
-        settingsWindow.window?.makeKeyAndOrderFront(nil)
+        if settingsWindow == nil { settingsWindow = makeSettingsWindow() }
+        settingsWindow?.showWindow(nil)
+        settingsWindow?.window?.makeKeyAndOrderFront(nil)
+        updateCountdownLabel()
     }
 
     private func makeSettingsWindow() -> NSWindowController {
@@ -1596,7 +2017,7 @@ extension AppDelegate {
     }
 
     private func showWeeklyPlan() {
-        if editorOriginal == nil || (weeklyEditor.draft == nil && (try? weeklyEditor.dataToSave()) == editorOriginal) {
+        if settings.planLoadError != nil || (weeklyEditor.draft == nil && !weeklyEditor.hasChanges) {
             loadWeeklyPlan()
         }
     }
@@ -1605,17 +2026,15 @@ extension AppDelegate {
         do {
             let data = try Data(contentsOf: SchedulePaths.config)
             try weeklyEditor.load(data)
-            editorOriginal = data
             settings.planLoadError = nil
         } catch {
-            editorOriginal = nil
             settings.planLoadError = error.localizedDescription
         }
     }
 
     private func saveWeeklyPlan(_ data: Data) throws {
         _ = try ScheduleConfig.decode(data)
-        guard let editorOriginal, try Data(contentsOf: SchedulePaths.config) == editorOriginal else {
+        guard let editorOriginal = weeklyEditor.original, try Data(contentsOf: SchedulePaths.config) == editorOriginal else {
             throw ScheduleError("每周计划已在其他地方修改。点按“取消”可重新读取。")
         }
         if data != editorOriginal {
@@ -1623,13 +2042,21 @@ extension AppDelegate {
         }
         reloadSchedule()
         updateCountdownLabel()
-        loadWeeklyPlan()
+        guard configError == nil, lastConfigData == data else {
+            throw ScheduleError("无法确认计划已生效。请检查计划文件后重试。")
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        log.record("exit.begin")
+        defer {
+            log.record("exit.cleanup", ["assertion": temporary.id.map(String.init) ?? "none", "sleepDisabled": sleepState.reportValue])
+            log.drain()
+        }
         powerShortcuts.stop()
         powerActionTask?.cancel()
         try? temporary.stop()
+        if temporary.id == nil, sleepState == .normal { observeSession() }
         lidWarning?.stop()
         cancelKeepAwakeTimer()
         // Remove only this process's own session marker.
@@ -1754,11 +2181,31 @@ private final class WakeDeadlinePicker: NSView {
 }
 
 @MainActor
-private final class WakeSettingsView: NSView, NSTextFieldDelegate {
+final class WakeSettingsView: NSView, NSTextFieldDelegate {
     private let timerModel = WakeTimerPickerModel()
     private let batterySlider = ReleaseCommitSlider()
     private let stack = NSStackView()
     private var deadlinePicker: WakeDeadlinePicker?
+    var onUnlimited: (() throws -> Void)?
+    var isUnlimited: Bool { timerModel.unlimited }
+
+    func cancelTimerInteraction() {
+        timerModel.cancelInteraction()
+        if let shownTimer, !isUnlimited { showTimer(shownTimer) }
+    }
+
+    func showUnlimited(_ enabled: Bool) {
+        guard enabled != timerModel.unlimited else { return }
+        timerModel.unlimited = enabled
+        if enabled {
+            deadlinePicker?.hideCalendar()
+            deadlinePicker?.isHidden = true
+        } else if let shownTimer {
+            showTimer(shownTimer)
+        }
+        onSizeChange?()
+    }
+
     private let battery = NSTextField()
     private var shownTimer: WakeTimerChoice?
     private var committedBattery = WakePreferences.defaults.batteryLimit ?? 0
@@ -1768,7 +2215,12 @@ private final class WakeSettingsView: NSView, NSTextFieldDelegate {
 
     init() {
         super.init(frame: .zero)
-        let timer = makeWakeTimerPicker(model: timerModel) { [weak self] option in self?.selectTimer(option) }
+        let timer = makeWakeTimerPicker(model: timerModel, select: { [weak self] option in
+            self?.selectTimer(option)
+        }, confirm: { [weak self] in
+            guard let self, self.window?.isVisible == true, !self.isHiddenOrHasHiddenAncestor else { return }
+            do { try self.onUnlimited?() } catch { self.onError?(error) }
+        })
         timer.heightAnchor.constraint(equalToConstant: 30).isActive = true
         batterySlider.minValue = 0
         batterySlider.maxValue = 99
@@ -1835,13 +2287,13 @@ private final class WakeSettingsView: NSView, NSTextFieldDelegate {
 
     required init?(coder: NSCoder) { nil }
 
-    private func selectTimer(_ option: WakeTimerOption) {
+    func selectTimer(_ option: WakeTimerOption) {
         let selection: WakeTimerChoice
         switch option {
         case .off: selection = .off
         case .minutes(let minutes): selection = .minutes(minutes)
         case .custom:
-            guard timerModel.selection != .custom else { return }
+            guard timerModel.selection != .custom || timerModel.unlimited else { return }
             timerModel.selection = .custom
             if case .until(let date) = shownTimer, date > Date() { showDeadline(date) }
             else { showDeadline(Date().addingTimeInterval(3600)) }
@@ -1857,7 +2309,10 @@ private final class WakeSettingsView: NSView, NSTextFieldDelegate {
     }
 
     func show(_ settings: WakePreferences) {
-        if shownTimer != settings.timer { showTimer(settings.timer) }
+        if shownTimer != settings.timer {
+            if isUnlimited { shownTimer = settings.timer }
+            else { showTimer(settings.timer) }
+        }
         committedBattery = settings.batteryLimit ?? 0
         if !batterySlider.trackingMouse { batterySlider.integerValue = committedBattery }
         if !batterySlider.trackingMouse, battery.currentEditor() == nil { showBatteryReadout() }

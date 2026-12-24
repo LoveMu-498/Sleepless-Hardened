@@ -67,6 +67,8 @@ final class LidWarningMonitor {
         return (property as! NSNumber).boolValue
     }
 
+    var lidClosed: Bool? { flag("AppleClamshellState") }
+
     func sample() {
         guard enabled else { return }
         if gate.update(closed: flag("AppleClamshellState"), disabled: flag("SleepDisabled"), now: ProcessInfo.processInfo.systemUptime) {

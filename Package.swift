@@ -14,13 +14,13 @@ let package = Package(
             dependencies: [.product(name: "KeyboardShortcuts", package: "KeyboardShortcuts")],
             path: ".",
             exclude: [
-                "build", "tests", "CHANGELOG.md", "CONTRIBUTING.md", "GLOSSARY.md",
+                "assets", "build", "tests", "CHANGELOG.md", "CONTRIBUTING.md", "GLOSSARY.md",
                 "Info.plist", "KeyboardShortcuts-LICENSE.txt", "LICENSE", "README.md",
                 "SCHEDULING.zh-CN.md", "SECURITY.md", "build.sh", "schedule.example.json",
                 "sleepless", "sleepless.sudoers.template",
             ],
             sources: [
-                "App.swift", "Schedule.swift", "CLI.swift", "LidWarning.swift", "TemporaryWake.swift",
+                "App.swift", "Diagnostics.swift", "InteractionSounds.swift", "WakeSession.swift", "Schedule.swift", "CLI.swift", "LidWarning.swift", "TemporaryWake.swift",
                 "WakeModePicker.swift", "WeeklyPlanEditor.swift", "PowerActions.swift", "PowerShortcuts.swift",
                 "SettingsWindow.swift", "PowerIntents.swift", "PowerCommand.swift",
             ],
@@ -31,7 +31,7 @@ let package = Package(
             dependencies: ["Sleepless"],
             path: "tests",
             exclude: ["LidWarningTests.swift", "ScheduleTests.swift", "TemporaryWakeTests.swift"],
-            sources: ["PowerKeyReleaseTests.swift", "PowerCommandTests.swift"]
+            sources: ["PowerKeyReleaseTests.swift", "PowerCommandTests.swift", "WakePickerTests.swift", "WakeSessionTests.swift"]
         ),
     ]
 )

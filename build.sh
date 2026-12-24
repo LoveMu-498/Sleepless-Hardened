@@ -57,6 +57,8 @@ echo "==> Assembling bundle"
 mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"
 cp "$REPO/Info.plist" "$CONTENTS/Info.plist"
 cp "$PRODUCTS/$APP_NAME" "$CONTENTS/MacOS/$APP_NAME"
+mkdir "$CONTENTS/Resources/Sounds"
+cp "$REPO/assets/Sounds/End.wav" "$CONTENTS/Resources/Sounds/"
 cp "$REPO/LICENSE" "$CONTENTS/Resources/Sleepless-LICENSE.txt"
 ditto "$PRODUCTS/KeyboardShortcuts_KeyboardShortcuts.bundle" \
       "$CONTENTS/Resources/KeyboardShortcuts_KeyboardShortcuts.bundle"

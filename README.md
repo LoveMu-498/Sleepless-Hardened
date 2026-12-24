@@ -8,7 +8,11 @@ macOS 菜单栏工具，可在下载、同步或长任务期间让 Mac 保持运
 | 熄屏 | 允许显示器休眠，开盖时防止 Mac 闲置休眠 |
 | 合盖 | 请求在合盖后继续运行，需另行配置管理员授权 |
 
-三档都可以设置时间和剩余电量结束条件，先达到的条件生效。每周计划适用于合盖模式。右键菜单提供立即休眠、立即熄屏和先熄屏再休眠。全局快捷键在应用设置中录制。
+三档都可以设置时间和剩余电量结束条件，先达到的条件生效。每周计划可按档位定时开启或关闭，支持跨午夜。右键菜单提供立即休眠、立即熄屏和先熄屏再休眠。全局快捷键在应用设置中录制。
+
+未设置明确截止时间时，连续运行默认最多 16 小时。需要更长时间时，可在定时条上确认本次不限时。
+
+**从 1.4.9 升级**前，请检查旧计划。每个时段须持续 2 至 22 小时，已启用的计划至少相隔 5 分钟。详见[计划冲突与恢复](SCHEDULING.zh-CN.md#冲突与恢复)。
 
 ## 从源码运行
 
@@ -35,3 +39,5 @@ open build/Sleepless.app
 本项目是 Adam Boudjemaa 的 Sleepless 的独立衍生版，基于上游 [v1.2.7](https://github.com/Aboudjem/Sleepless/releases/tag/v1.2.7)（`2a690e50724ffc17440ef58e5e0c9f69c82452fa`）。原项目提供菜单栏合盖保持运行与电量保护。本版本增加亮屏和熄屏会话、每周计划、CLI、合盖警告和电源快捷操作，并调整管理员授权与休眠恢复方式。
 
 源码使用 [MIT 许可证](LICENSE)，保留 Adam Boudjemaa 的原始版权声明。全局快捷键使用 Sindre Sorhus 的 [KeyboardShortcuts 3.1.0](https://github.com/sindresorhus/KeyboardShortcuts/tree/772133d9dbe800fdac0473226822994c5c162c58)，其 [MIT 许可证](KeyboardShortcuts-LICENSE.txt) 随源码和应用包提供。
+
+[操作音效](assets/Sounds/)由 OpenAI Sound 生成并经剪辑，随项目按 MIT 许可提供。应用打包 End.wav 用于结束会话。切换档位时调用 macOS 自带的系统音效。
